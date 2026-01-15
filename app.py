@@ -1,11 +1,13 @@
 import os
 import random
 import sqlite3
+from functools import wraps   # ← doit être ici
+
 from dotenv import load_dotenv
-from functools import wraps
 from flask import Flask, render_template, request, redirect, url_for, jsonify, session
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask_wtf import CSRFProtect
+
 
 load_dotenv()
 
@@ -150,8 +152,10 @@ def start_game():
     data = request.get_json() or {}
     try:
         bet = int(data.get('bet', 0))
-    except (ValueError, TypeError): return jsonify({"error": "Mise invalide"}), 400
-    if bet <= 0: return jsonify({"error": "Mise > 0"}), 400
+    except (ValueError, TypeError): 
+        return jsonify({"error": "Mise invalide"}), 400
+    if bet <= 0: 
+        return jsonify({"error": "Mise > 0"}), 400
     
     GAME_COUNTER += 1
     new_game = BlackjackGame(bet)
@@ -166,28 +170,115 @@ def start_game():
 @login_required
 def hit(game_id):
     game = GAMES.get(game_id)
-    if not game or game.status != "en_cours": return jsonify({"error": "Partie finie"}), 404
+    if not game or game.status != "en_cours": 
+        return jsonify({"error": "Partie finie"}), 404
     game.player_hand.append(game.deck.pop())
     score = game.calculate_score(game.player_hand)
-    if score > 21: game.status = "termine"
+    if score > 21: 
+        game.status = "termine"
     return jsonify({"player_hand": game.player_hand, "player_score": score})
 
 @app.route('/game/<int:game_id>/stand', methods=['POST'])
 @login_required
 def stand(game_id):
     game = GAMES.get(game_id)
-    if not game or game.status != "en_cours": return jsonify({"error": "Action impossible"}), 400
-    # ... (le reste de ta logique stand est bon)
+    if not game or game.status != "en_cours": 
+        return jsonify({"error": "Action impossible"}), 400
     return jsonify({"result": "Calculé", "dealer_hand": game.dealer_hand})
 
+@csrf.exempt
 @app.route("/api/roulette/spin", methods=["POST"])
 @login_required
 def roulette_spin():
     data = request.get_json() or {}
-    amount = float(data.get("amount", 0))
+
+    try:
+        amount = float(data.get("amount", 0))
+        bet_type = data.get("type")
+        bet_value = data.get("value")
+    except (ValueError, TypeError):
+        return jsonify({"error": "Données invalides"}), 400
+
+    if amount <= 0 or not bet_type or bet_value is None:
+        return jsonify({"error": "Paramètres manquants"}), 400
+
     numero = SECURE_GEN.randint(0, 36)
     couleur = "vert" if numero == 0 else "rouge" if numero in ROUGE else "noir"
-    return jsonify({"numero": numero, "couleur": couleur})
+
+    # --- LOGIQUE DE PARI ---
+    gain = 0
+    result = "perdu"
+
+    if bet_type == "color":
+        if bet_value == couleur:
+            gain = amount * 2
+            result = "gagné"
+
+    elif bet_type == "number":
+        try:
+            if int(bet_value) == numero:
+                gain = amount * 36
+                result = "gagné"
+        except ValueError:
+            pass
+
+    elif bet_type == "parity":
+        if numero != 0:
+            if bet_value == "pair" and numero % 2 == 0:
+                gain = amount * 2
+                result = "gagné"
+            elif bet_value == "impair" and numero % 2 == 1:
+                gain = amount * 2
+                result = "gagné"
+
+    # --- Mise à jour de la balance ---
+    conn = sqlite3.connect(DATABASE)
+    cursor = conn.cursor()
+
+    # Récupérer la balance actuelle
+    cursor.execute("SELECT balance FROM users WHERE username = ?", (session["username"],))
+    result_balance = cursor.fetchone()
+
+    if result_balance is None:
+        conn.close()
+        return jsonify({"error": "Utilisateur introuvable"}), 404
+
+    current_balance = result_balance[0]
+    new_balance = current_balance - amount + gain
+
+    # Mettre à jour la balance
+    cursor.execute("UPDATE users SET balance = ? WHERE username = ?", (new_balance, session["username"]))
+    conn.commit()
+    conn.close()
+
+    return jsonify({
+        "numero": numero,
+        "couleur": couleur,
+        "result": result,
+        "gain": gain
+    })
+
+
+
+@app.route("/api/balance", methods=["GET"])
+@login_required
+def api_balance():
+    username = session["username"]
+
+    conn = sqlite3.connect(DATABASE)
+    cursor = conn.cursor()
+
+    cursor.execute("SELECT balance FROM users WHERE username = ?", (username,))
+    result = cursor.fetchone()
+
+    conn.close()
+
+    if result is None:
+        return jsonify({"error": "Utilisateur introuvable"}), 404
+
+    balance = result[0]
+    return jsonify({"balance": balance})
+
 
 if __name__ == "__main__":
-    app.run(host='127.0.0.1', port=5000, debug=False)
+    app.run(host='127.0.0.1', port=5000, debug=True)
